@@ -48,47 +48,49 @@ For this prototype, I wired up a 8x8 matrix which, naturally, started with desig
 
 This relatively simple design gives you a solid feel for charlieplexing without drowning in complex wiring. In a world where we are always looking for an extra GPIO, being able to drive an exponential number of LEDs over just $$ n $$ GPIO pins genuinely feels rewarding.  
 
-Of course, it comes with its own trade-offs. Managing a matrix this large increases your RAM overhead, which directly impacts your microcontroller choice. The obvious place to look first is the LED state itself. With charlieplexing, $n$ GPIO pins address $n(n-1)$ LEDs, and for monochrome LEDs with no brightness control you need one bit each, so keeping track of the current state costs
+Of course, it comes with its own trade-offs. A matrix this big eats into your RAM, and that directly decides which microcontroller you can get away with. The first place I looked was the LED state itself. With charlieplexing, $n$ GPIO pins drive $n(n-1)$ LEDs, and since my LEDs are monochrome with no brightness control, each one only needs a single bit. So keeping track of the current state costs
 
 $$\frac{n(n-1)}{8} \text{ bytes}$$
 
-Double that for a framebuffer, so the display can be scanned out of one buffer while the next frame is written into the other. In my case, 16 pins address 240 LEDs, which works out to
+I doubled that for a framebuffer, so I could scan the display out of one buffer while writing the next frame into the other. For my 16 pins driving 240 LEDs, that works out to
 
 $$2 \times \left(\frac{16(16-1)}{8}\right) = 60 \text{ bytes}$$
 
-Sixty bytes is nothing, and that turns out to be the interesting part. Brightness and color do scale this up, since greyscale means storing one bitplane per bit of depth and color multiplies that by three, but 4-bit greyscale across 240 LEDs is still only 120 bytes per buffer and full 24-bit color is 720. If the framebuffer were the whole story, this project would run on almost any 8-bit part you have in a drawer.
+Sixty bytes is nothing, and honestly that is the interesting part. Brightness and colour would scale this up, greyscale means one bitplane per bit of depth and colour multiplies that by three, but even 4-bit greyscale across 240 LEDs is only 120 bytes per buffer, and full 24-bit colour is 720. If the framebuffer were the whole story, I could have run this on almost any 8-bit part lying around in my drawer.
 
-The real cost is the simulation sitting behind the display, and it is worth working out the floor for a proper one before looking at what I actually did.
+The real cost is the simulation sitting behind the display. Before I show you what I actually did, let me work out what a proper one would have cost me.
 
 ### The theoretical floor for a real fluid solver
 
-If you want fluid that is actually incompressible, the standard approach is FLIP, where particles carry the motion and a grid enforces the physics. The grid is staggered, also called a MAC grid, which means velocities do not live at cell centres. The horizontal velocity lives on the vertical face between two horizontally adjacent cells, and the vertical velocity lives on the horizontal face between two vertically adjacent cells, so each velocity is shared by exactly the two cells it moves fluid between. That is what makes the divergence of a cell a simple difference of four stored values.
+If you want fluid that is actually incompressible, FLIP is the way to go. Particles carry the motion and a grid enforces the physics. The grid is staggered, also called a MAC grid, which means the velocities don't sit at the cell centres. The horizontal velocity lives on the vertical face between two side-by-side cells, and the vertical velocity lives on the horizontal face between two stacked cells. Each velocity is shared by exactly the two cells it moves fluid between, and that is what turns the divergence of a cell into a simple difference of four stored values.
 
-Worth being precise about how this is laid out in practice, because it is not what the geometry suggests. A grid of $N$ cells per axis has $N+1$ faces per axis, so you might expect the velocity arrays to be sized differently from the pressure array. The reference implementation does not do that. It allocates every grid array at the same length and absorbs the extra face by adding one to each dimension:
+It is worth being precise about how this gets laid out, because it isn't what the geometry suggests. A grid of $N$ cells per axis has $N+1$ faces per axis, so you'd expect the velocity arrays to be sized differently from the pressure array. The JavaScript code from 10 Minutes Physics doesn't do that. It allocates every grid array at the same length and absorbs the extra face by adding one to each dimension:
 
 $$f_{NumX} = \left\lfloor \frac{w}{h} \right\rfloor + 1, \qquad f_{NumY} = \left\lfloor \frac{h_t}{h} \right\rfloor + 1, \qquad f_{NumCells} = f_{NumX} \cdot f_{NumY}$$
 
-The staggering then lives entirely in the indexing. For cell $(i,j)$ at index $i \cdot n + j$, the value u[i*n + j] is the velocity on that cell's left face and v[i*n + j] is the velocity on its bottom face, so the right face is just the next index along and the top face the next index up. Divergence falls out as
+The staggering then lives entirely in the indexing. For cell $(i,j)$ at index $i \cdot n + j$, the value `u[i*n + j]` is the velocity on that cell's left face and `v[i*n + j]` is the velocity on its bottom face, so the right face is just the next index along and the top face is the next index up. Divergence falls out as
 
 $$\nabla \cdot \mathbf{u} = u_{i+1,j} - u_{i,j} + v_{i,j+1} - v_{i,j}$$
 
-For a display 16 cells across, that gives $f_{NumX} = f_{NumY} = 17$ and $f_{NumCells} = 289$. Uniform array sizing costs a little memory on the unused corner but removes an entire category of indexing bug, which on a part with no debugger attached is a trade worth making.
+For a display 16 cells across, that gives $f_{NumX} = f_{NumY} = 17$ and $f_{NumCells} = 289$. Sizing every array the same wastes a little memory on the unused corner, but it kills off a whole category of indexing bugs. On a part with no debugger attached, I'd take that trade every time.
 
-Now count how many of those arrays one step needs. Particle velocities are splatted onto the faces, so you need u and v plus a matching pair of weight accumulators, du and dv, to normalise by. The face velocities have to be copied into prevU and prevV before the pressure solve, because the transfer back to the particles blends the grid velocity against the particle's own velocity plus the grid's change, and you cannot form that change without the original. The solve needs pressure p and a static mask s marking solid cells, the transfer needs cellType to distinguish fluid from air from solid, and drift compensation needs particleDensity per cell. Ten arrays, all at $f_{NumCells}$, four bytes each:
+Now let me count how many of those arrays a single step needs. Particle velocities get splatted onto the faces, so you need u and v plus a matching pair of weight accumulators, du and dv, to normalise by. The face velocities have to be copied into prevU and prevV before the pressure solve, because the transfer back to the particles blends the grid velocity against the particle's own velocity plus the grid's change, and you can't work out that change without the original. The solve needs pressure p and a static mask s marking solid cells, the transfer needs cellType to tell fluid from air from solid, and drift compensation needs particleDensity per cell. That is ten arrays, all at $f_{NumCells}$, four bytes each:
 
-Array	Count	Bytes
-u, v	289 each	2,312
-du, dv	289 each	2,312
-prevU, prevV	289 each	2,312
-p	289	1,156
-s	289	1,156
-cellType	289	1,156
-particleDensity	289	1,156
+| Array | Count | Bytes |
+|:---|:---|---:|
+| u, v | 289 each | 2,312 |
+| du, dv | 289 each | 2,312 |
+| prevU, prevV | 289 each | 2,312 |
+| p | 289 | 1,156 |
+| s | 289 | 1,156 |
+| cellType | 289 | 1,156 |
+| particleDensity | 289 | 1,156 |
+
 $$10 \times 289 \times 4 = 11{,}560 \text{ bytes} \approx 11.3 \text{ KB}$$
 
-The reference also carries a cellColor array at three floats per cell, another 3,468 bytes, which a monochrome matrix can drop outright.
+His code also carries a cellColor array at three floats per cell, another 3,468 bytes, which a monochrome matrix like mine can drop outright.
 
-Then the particles. The reference seeds them on a hexagonal lattice with a radius of $0.3h$, column spacing $dx = 2r$ and row spacing $dy = \frac{\sqrt{3}}{2}dx$, which packs
+Then the particles. He seeds them on a hexagonal lattice with a radius of $0.3h$, column spacing $dx = 2r$ and row spacing $dy = \frac{\sqrt{3}}{2}dx$, which packs
 
 $$\frac{1}{dx \cdot dy} = \frac{1}{0.6h \times 0.5196h} \approx 3.21 \text{ particles per cell}$$
 
@@ -96,7 +98,7 @@ A circular display of diameter 16 covers $\pi \cdot 8^2 \approx 201$ cells, so f
 
 $$645 \times 4 \times 4 = 10{,}320 \text{ bytes} \approx 10.1 \text{ KB}$$
 
-Particles also have to be pushed apart so they do not pile into each other, and checking every pair at that count is $\binom{645}{2} = 207{,}690$ tests per iteration, run twice per step. So you build a spatial hash instead. This is the part that surprised me: the hash does not reuse the fluid grid, it runs on its own much finer spacing of $2.2r$, which at $r = 0.3h$ is $0.66h$, giving
+Particles also have to be pushed apart so they don't pile into each other, and checking every pair at that count is $\binom{645}{2} = 207{,}690$ tests per iteration, run twice per step. So you build a spatial hash instead. This is the bit that surprised me: the hash doesn't reuse the fluid grid, it runs on its own much finer spacing of $2.2r$, which at $r = 0.3h$ works out to $0.66h$, giving
 
 $$p_{NumX} = \left\lfloor \frac{16h}{0.66h} \right\rfloor + 1 = 25, \qquad p_{NumCells} = 25^2 = 625$$
 
@@ -104,41 +106,44 @@ It needs a count per hash cell, a prefix sum with a guard entry, and one particl
 
 $$625 \times 4 + 626 \times 4 + 645 \times 4 = 2500 + 2504 + 2580 = 7584 \text{ bytes} \approx 7.4 \text{ KB}$$
 
-Add the lookup tables mapping grid positions to LEDs, roughly 432 bytes for the pin pairs and 512 for the reverse map, plus the 60 byte framebuffer, and a direct port lands at
+Throw in the lookup tables mapping grid positions to LEDs, roughly 432 bytes for the pin pairs and 512 for the reverse map, plus the 60 byte framebuffer, and a direct port lands at
 
 $$11{,}560 + 10{,}320 + 7{,}584 + 944 + 60 = 30{,}468 \text{ bytes} \approx 29.8 \text{ KB}$$
 
-You can trim that without touching the algorithm. s and cellType only ever hold a handful of distinct values, so they become single bytes and save 1,734. The hash counts and indices all fit in 16 bits at this scale, saving another 3,792. That brings it to about 24 KB, which is the honest floor: everything that remains is a quantity the solver genuinely reads or writes every frame.
+You can trim that without touching the algorithm. s and cellType only ever hold a handful of distinct values, so they drop to single bytes and save 1,734. The hash counts and indices all fit in 16 bits at this scale, saving another 3,792. That brings it down to about 24 KB, and that is the real floor. Everything left is something the solver genuinely reads or writes every frame.
 
 ### What I actually used
 
-My implementation does none of that. There are no face velocities, so there is no staggered grid to size in the first place. The particles are a flat structure of parallel arrays:
+My implementation does none of that. There are no face velocities, so there is no staggered grid to size in the first place. The particles are just a flat structure of parallel arrays:
 
+```c
 #define MAX_PARTS 120
 typedef struct {
     float px[MAX_PARTS], py[MAX_PARTS];
     float vx[MAX_PARTS], vy[MAX_PARTS];
     int n;
 } FluidSim;
+```
 
 $$4 \times 120 \times 4 + 4 = 1924 \text{ bytes}$$
 
-Behind it sits exactly one grid array, and it is not a pressure field. It is a count of how many particles currently occupy each cell:
+Behind it sits exactly one grid array, and it isn't a pressure field. It is just a count of how many particles are sitting in each cell:
 
+```c
 static int cellCnt[GH][GW];
+```
 
 $$16 \times 16 \times 4 = 1024 \text{ bytes}$$
 
-Pressure comes out of reading the four neighbouring counts and nudging velocity away from whichever side is more crowded. It is not solved, it is sampled, so there is no pressure array, no weight accumulators, no saved previous velocities, no cell type array and no solid mask. Collisions move particles directly rather than transferring through the grid, so the entire back half of the FLIP cycle disappears and takes its memory with it. At 120 particles the naive pairwise check is only $\binom{120}{2} = 7140$ tests per substep, cheap enough that the spatial hash is not worth its 7.4 KB either.
+Pressure comes out of reading the four neighbouring counts and nudging the velocity away from whichever side is more crowded. It isn't solved, it is sampled. So there is no pressure array, no weight accumulators, no saved previous velocities, no cell type array and no solid mask. Collisions move particles directly instead of transferring through the grid, so the entire back half of the FLIP cycle disappears and takes its memory with it. At 120 particles the naive pairwise check is only $\binom{120}{2} = 7140$ tests per substep, cheap enough that the spatial hash isn't worth its 7.4 KB either.
 
 $$1924 + 1024 = 2948 \text{ bytes} \approx 2.9 \text{ KB}$$
 
-Add the single unpacked framebuffer at 256 bytes and the handful of shared variables for the accelerometer and mode state, and the simulation side comes to 3,249 bytes. The complete firmware commits 11,288 bytes once you count both core stacks, the heap reserve and the SDK's own static data. On an RP2350 with 520 KB of SRAM that is 2.1 percent, so roughly ten times cheaper than the floor above, and with enough headroom left to have done it properly if I had wanted to.
+Add the single unpacked framebuffer at 256 bytes and the handful of shared variables for the accelerometer and mode state, and the simulation side comes to 3,249 bytes. The complete firmware commits 11,288 bytes once you count both core stacks, the heap reserve and the SDK's own static data. On an RP2350 with 520 KB of SRAM that is 2.1 percent, roughly ten times cheaper than the floor above, with plenty of headroom left to have done it properly if I had wanted to.
 
 ### How this scales
 
-Every term scales with the area of the display, so the diameter is squared throughout. Running the same formulas at a diameter of 32 gives $f_{NumCells} = 33^2 = 1089$ for 43,560 bytes of grid, about 2,581 particles for 41,296 bytes, and a hash grid of $49^2 = 2401$ cells for 29,536 bytes. That is roughly 112 KB before a single LED has been lit, just under four times the 16 diameter figure, as you would expect. The framebuffer quadruples too, from 60 bytes to 240, which is still nothing. Pick your solver before you pick your microcontroller.
-
+Every term scales with the area of the display, so the diameter gets squared throughout. Running the same formulas at a diameter of 32 gives $f_{NumCells} = 33^2 = 1089$ for 43,560 bytes of grid, about 2,581 particles for 41,296 bytes, and a hash grid of $49^2 = 2401$ cells for 29,536 bytes. That is roughly 112 KB before a single LED has been lit, just under four times the diameter-16 figure, which is what you'd expect. The framebuffer quadruples too, from 60 bytes to 240, which is still nothing. Moral of the story, pick your solver before you pick your microcontroller.
 
 That was quite a detour, now coming back to the schematic and charliplexing.
 I later upgraded to the desing from mitxela's video. It helped me make soldering easier. I was able to visualize the routes better for soldering it on a PCB.
