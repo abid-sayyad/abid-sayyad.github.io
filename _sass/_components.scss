@@ -139,3 +139,55 @@ code {
   }
 
 }
+
+// Two images next to each other, e.g. <div class="side-by-side"><img><img></div>.
+// Both get the same height so images with different aspect ratios line up;
+// the height shrinks on narrow screens so the pair still fits.
+.side-by-side {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: $spacer-2;
+  margin: $spacer-3 0;
+
+  img {
+    height: min(420px, 70vw);
+    width: auto;
+    max-width: none;
+  }
+}
+
+// One step of a walkthrough: an image with a caption under it.
+// e.g. <figure class="step"><img ...><figcaption>...</figcaption></figure>
+.step {
+  margin: $spacer-3 0;
+  text-align: center;
+
+  img {
+    display: block;
+    margin: 0 auto;
+    width: auto;
+    max-width: 100%;
+    max-height: 460px;
+  }
+
+  figcaption {
+    margin: $spacer-1 auto 0;
+    max-width: 32em;
+    font-size: 14px;
+    line-height: 1.4;
+    color: #666;
+  }
+}
+
+// Caption for an image or a side-by-side pair that isn't inside a <figure>.
+// Listed twice so it also beats `.prose p`, which sets a larger font size.
+.caption,
+.prose .caption {
+  margin: $spacer-1 auto 0;
+  max-width: 32em;
+  font-size: 14px;
+  line-height: 1.4;
+  color: #666;
+  text-align: center;
+}
