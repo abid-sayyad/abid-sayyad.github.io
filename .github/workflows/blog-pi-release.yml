@@ -1,0 +1,57 @@
+# Put this in your blog repo (abid-sayyad.github.io), on the deploy branch, as
+#   .github/workflows/pi-release.yml
+# On every push to deploy it builds the Jekyll blog on GitHub's machine, checks it, and publishes
+# the result as the release "live". The Pi checks that release every 3 minutes and deploys a new
+# build by itself (pi/zero/pull-deploy.sh), with rollback if the new build fails its check.
+# Your existing pages.yml keeps publishing to GitHub Pages as before; the two don't touch.
+name: Publish the blog for the Pi
+
+on:
+  push:
+    branches: [deploy]
+  workflow_dispatch:
+
+concurrency:
+  group: pi-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Ruby and the Gemfile's gems
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Build with Jekyll
+        run: bundle exec jekyll build
+        env:
+          JEKYLL_ENV: production
+
+      - name: Check the build
+        run: |
+          test -s _site/index.html
+          grep -q "Breaks And Builds" _site/index.html
+          test -s _site/about/index.html
+          test -s _site/writing/index.html
+          echo "$GITHUB_SHA" > _site/version.txt
+          du -sh _site
+
+      - name: Pack the built site
+        run: tar -czf site.tar.gz -C _site .
+
+      - name: Replace the "live" release with this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          short="${GITHUB_SHA::7}"
+          gh release delete live --yes --cleanup-tag || true
+          gh release create live site.tar.gz --target "$GITHUB_SHA" \
+            --title "$short" --notes "Build of $GITHUB_SHA, picked up by the Pi." --latest=false
